@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Regime Terminal LIVE</title>
+
+<style>
+body { background:#0b0f14; color:#e6edf3; font-family:Arial; }
+.container { padding:10px; display:flex; flex-direction:column; gap:10px; }
+
+.card { background:#111821; padding:12px; border-radius:10px; border:1px solid #1f2a36; }
+
+.big { text-align:center; font-weight:bold; }
+.small { font-size:12px; color:#9aa4ad; }
+
+.good { color:#00ff9c; }
+.bad { color:#ff4d4d; }
+
+canvas { width:100%; height:220px; }
+
+.row { display:flex; justify-content:space-between; padding:4px 0; border-bottom:1px solid #1f2a36; }
+</style>
+</head>
+
+<body>
+
+<div class="container">
+
+<div class="card" id="status">Loading...</div>
+<div class="card"><canvas id="chart"></canvas></div>
+<div class="card" id="execution"></div>
+<div class="card" id="pairs"></div>
+
+</div>
+
+<script>
+
+// ===== DATA =====
+
+// BTC 15m
+async function fetchBTC(){
+  let r = await fetch("https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=15m&limit=200");
+  let d = await r.json();
+  return d.map(x=>parseFloat(x[4]));
+}
+
+// Proxy intraday (approx)
+async function fetchAsset(symbol){
+  try{
+    let proxy="https://corsproxy.io/?";
+    let url=`https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?range=5d&interval=15m`;
+    let r=await fetch(proxy+encodeURIComponent(url));
+    let d=await r.json();
+    return d.chart.result[0].indicators.quote[0].close.filter(x=>x!=null);
+  }catch{return null;}
+}
+
+// ===== MATH =====
+
+function corr(a,b){
+  let mA=a.reduce((x,y)=>x+y)/a.length;
+  let mB=b.reduce((x,y)=>x+y)/b.length;
+  let num=0,dA=0,dB=0;
+
+  for(let i=0;i<a.length;i++){
+    num+=(a[i]-mA)*(b[i]-mB);
+    dA+=(a[i]-mA)**2;
+    dB+=(b[i]-mB)**2;
+  }
+
+  return num/Math.sqrt(dA*dB);
+}
+
+function z(arr){
+  let m=arr.reduce((a,b)=>a+b)/arr.length;
+  let s=Math.sqrt(arr.map(x=>(x-m)**2).reduce((a,b)=>a+b)/arr.length);
+  return (arr[arr.length-1]-m)/s;
+}
+
+// ===== CHART =====
+
+function draw(data1,data2){
+  let c=document.getElementById("chart");
+  let ctx=c.getContext("2d");
+  ctx.clearRect(0,0,c.width,c.height);
+
+  let all=[...data1,...data2];
+  let max=Math.max(...all);
+  let min=Math.min(...all);
+
+  function line(data,color){
+    ctx.beginPath();
+    ctx.strokeStyle=color;
+
+    data.forEach((v,i)=>{
+      let x=i*(c.width/data.length);
+      let y=c.height-((v-min)/(max-min))*c.height;
+      i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);
+    });
+
+    ctx.stroke();
+  }
+
+  line(data1,"#00ff9c"); // BTC
+  line(data2,"#ffaa00"); // asset
+}
+
+// ===== ENGINE =====
+
+async function run(){
+
+  document.getElementById("status").innerText="Fetching...";
+
+  let btc = await fetchBTC();
+
+  let assets=[
+    {name:"OIL",sym:"CL=F"},
+    {name:"GOLD",sym:"GC=F"},
+    {name:"SILVER",sym:"SI=F"},
+    {name:"NASDAQ",sym:"^IXIC"},
+    {name:"DXY",sym:"DX-Y.NYB"}
+  ];
+
+  let pairs=[];
+
+  for(let a of assets){
+
+    let data = await fetchAsset(a.sym);
+    if(!data) continue;
+
+    let len=Math.min(btc.length,data.length);
+    let b=btc.slice(-len);
+    let d=data.slice(-len);
+
+    let spread=d.map((v,i)=>v-b[i]);
+    let c=corr(b,d);
+    let zz=z(spread);
+    let vol=Math.max(...spread.slice(-20))-Math.min(...spread.slice(-20));
+
+    pairs.push({name:a.name,btc:b,asset:d,corr:c,z:zz,vol});
+  }
+
+  pairs.sort((a,b)=>Math.abs(b.z*b.corr)-Math.abs(a.z*a.corr));
+
+  let top=pairs[0];
+
+  draw(top.btc,top.asset);
+
+  // ===== DECISION =====
+
+  let label="NO TRADE";
+  let action="";
+
+  if(Math.abs(top.z) > 1.8 && Math.abs(top.corr) > 0.5 && top.vol > 0.5){
+
+    label="TRADE";
+
+    if(top.corr < 0){
+      action = top.z < 0 ?
+        `BTC LONG / ${top.name} SHORT` :
+        `BTC SHORT / ${top.name} LONG`;
+    }else{
+      action = top.z < 0 ?
+        `LONG BOTH` :
+        `SHORT BOTH`;
+    }
+  }
+  else if(Math.abs(top.z) > 1.5){
+    label="PREPARE";
+  }
+
+  document.getElementById("execution").innerHTML=`
+    <div class="big ${label==="TRADE"?"good":"bad"}">${label}</div>
+    <div class="small">${action}</div>
+    <div class="small">Z:${top.z.toFixed(2)} Corr:${top.corr.toFixed(2)}</div>
+  `;
+
+  // ===== TABLE =====
+
+  let html="";
+
+  pairs.forEach(p=>{
+
+    let state="NO TRADE";
+
+    if(Math.abs(p.z)>1.8 && Math.abs(p.corr)>0.5) state="TRADE";
+    else if(Math.abs(p.z)>1.5) state="PREPARE";
+
+    html+=`
+      <div class="row">
+        <div>${p.name}</div>
+        <div>${state}</div>
+      </div>
+    `;
+  });
+
+  document.getElementById("pairs").innerHTML=html;
+
+  document.getElementById("status").innerText="LIVE 15m";
+}
+
+run();
+setInterval(run,60000);
+
+</script>
+
+</body>
+</html>
